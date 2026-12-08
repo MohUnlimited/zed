@@ -1,8 +1,8 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextDirection,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
@@ -263,7 +263,13 @@ impl Element for &'static str {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(SharedString::new_static(self), None, window, cx);
+        let layout_id = state.layout(
+            SharedString::new_static(self),
+            None,
+            TextDirection::LeftToRight,
+            window,
+            cx,
+        );
         (layout_id, state)
     }
 
@@ -329,7 +335,7 @@ impl Element for SharedString {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let state = TextLayout::default();
-        let layout_id = state.layout(self.clone(), None, window, cx);
+        let layout_id = state.layout(self.clone(), None, TextDirection::LeftToRight, window, cx);
         (layout_id, state)
     }
 
@@ -369,6 +375,7 @@ pub struct StyledText {
     runs: Option<Vec<TextRun>>,
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     delayed_font_family_overrides: Option<Vec<(Range<usize>, SharedString)>>,
+    direction: TextDirection,
     layout: TextLayout,
 }
 
@@ -380,8 +387,19 @@ impl StyledText {
             runs: None,
             delayed_highlights: None,
             delayed_font_family_overrides: None,
+            direction: TextDirection::LeftToRight,
             layout: TextLayout::default(),
         }
+    }
+
+    /// Set the base paragraph direction used to shape this text.
+    ///
+    /// Platforms that support right-to-left paragraph layout (DirectWrite on
+    /// Windows) apply it as the UAX #9 paragraph embedding level; other
+    /// platforms ignore it and keep left-to-right shaping.
+    pub fn with_direction(mut self, direction: TextDirection) -> Self {
+        self.direction = direction;
+        self
     }
 
     /// Get the layout for this element. This can be used to map indices to pixels and vice versa.
@@ -547,7 +565,9 @@ impl Element for StyledText {
             Self::apply_font_family_overrides(runs, overrides);
         }
 
-        let layout_id = self.layout.layout(self.text.clone(), runs, window, cx);
+        let layout_id = self
+            .layout
+            .layout(self.text.clone(), runs, self.direction, window, cx);
         (layout_id, ())
     }
 
@@ -606,6 +626,7 @@ pub(crate) struct TextMeasure {
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
+    direction: TextDirection,
     scale_factor: f32,
     font_generation: usize,
     element_state: TextLayout,
@@ -618,6 +639,7 @@ impl TextMeasure {
         if self.text != previous.text
             || self.font_size != previous.font_size
             || self.line_height != previous.line_height
+            || self.direction != previous.direction
             || self.scale_factor != previous.scale_factor
             || self.font_generation != previous.font_generation
             || self.runs != previous.runs
@@ -666,6 +688,7 @@ impl TextMeasure {
             text_style,
             font_size,
             line_height,
+            direction,
             element_state,
             ..
         } = self;
@@ -724,7 +747,7 @@ impl TextMeasure {
                 )
             } else if let Some(unclipped) = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
+                .shape_text_with_direction(text.clone(), font_size, &runs, None, None, *direction)
                 .log_err()
                 && unclipped
                     .iter()
@@ -754,12 +777,13 @@ impl TextMeasure {
         // Text that fails to shape is measured as empty.
         let (lines, len) = window
             .text_system()
-            .shape_text(
+            .shape_text_with_direction(
                 text,
                 font_size,
                 &runs,
                 wrap_width,            // Wrap if we know the width.
                 text_style.line_clamp, // Limit the number of lines if line_clamp is set.
+                *direction,
             )
             .log_err()
             .map(|lines| (lines, len))
@@ -813,12 +837,13 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
+        direction: TextDirection,
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
         window.request_keyed_measure(
             &crate::Style::default(),
-            self.measurement(text, runs, window),
+            self.measurement(text, runs, direction, window),
             TextMeasure::reuse_measurement,
             TextMeasure::measure,
         )
@@ -828,6 +853,7 @@ impl TextLayout {
         &self,
         text: SharedString,
         runs: Option<Vec<TextRun>>,
+        direction: TextDirection,
         window: &Window,
     ) -> TextMeasure {
         let text_style = window.text_style();
@@ -849,6 +875,7 @@ impl TextLayout {
             text_style,
             font_size,
             line_height,
+            direction,
             scale_factor: window.scale_factor(),
             font_generation: window.text_system().font_generation(),
             element_state: self.clone(),
@@ -1407,12 +1434,13 @@ mod tests {
             let fresh_size =
                 |space: Size<crate::AvailableSpace>, window: &mut Window, cx: &mut App| {
                     TextLayout::default()
-                        .measurement(text.clone(), None, window)
+                        .measurement(text.clone(), None, TextDirection::LeftToRight, window)
                         .measure(Size::default(), space, false, window, cx)
                 };
 
             let layout = TextLayout::default();
-            let mut measure = layout.measurement(text.clone(), None, window);
+            let mut measure =
+                layout.measurement(text.clone(), None, TextDirection::LeftToRight, window);
             let narrow_size = measure.measure(Size::default(), narrow, true, window, cx);
             // An unconstrained probe measures the unwrapped text, rather than answering
             // with the size of whatever was measured before it.
@@ -1433,7 +1461,8 @@ mod tests {
             // A measure with the same inputs takes over the lines, and measures the same
             // as one measuring from scratch.
             let next_layout = TextLayout::default();
-            let mut next = next_layout.measurement(text.clone(), None, window);
+            let mut next =
+                next_layout.measurement(text.clone(), None, TextDirection::LeftToRight, window);
             assert!(next.reuse_measurement(&mut measure));
             assert_eq!(painted_height(&next_layout), Some(wide_size.height));
             for space in [narrow, wide, unconstrained] {
@@ -1443,7 +1472,12 @@ mod tests {
                 );
             }
 
-            let mut changed = TextLayout::default().measurement("Other text".into(), None, window);
+            let mut changed = TextLayout::default().measurement(
+                "Other text".into(),
+                None,
+                TextDirection::LeftToRight,
+                window,
+            );
             assert!(!changed.reuse_measurement(&mut next));
         });
     }

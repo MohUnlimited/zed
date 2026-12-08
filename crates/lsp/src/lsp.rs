@@ -989,7 +989,6 @@ impl LanguageServer {
                                 ],
                             }),
                             deprecated_support: Some(true),
-                            preselect_support: Some(true),
                             tag_support: Some(TagSupport {
                                 value_set: vec![CompletionItemTag::DEPRECATED],
                             }),

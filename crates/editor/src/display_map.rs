@@ -95,8 +95,8 @@ pub use wrap_map::{WrapPoint, WrapRow, WrapSnapshot};
 
 use collections::{HashMap, HashSet, IndexSet};
 use gpui::{
-    App, Context, Entity, EntityId, Font, HighlightStyle, Hsla, LineLayout, Pixels, UnderlineStyle,
-    WeakEntity,
+    App, Context, Entity, EntityId, Font, HighlightStyle, Hsla, LineLayout, Pixels, TextDirection,
+    UnderlineStyle, WeakEntity, detect_text_direction,
 };
 use language::{
     LanguageAwareStyling, Point, Subscription as BufferSubscription,
@@ -2067,7 +2067,14 @@ impl DisplaySnapshot {
         }
 
         let font_size = editor_style.text.font_size.to_pixels(*rem_size);
-        text_system.layout_line(&line, font_size, &runs, None)
+        let direction = if crate::element::language_supports_paragraph_direction(
+            self.buffer_snapshot().language_at(MultiBufferOffset(0)),
+        ) {
+            self.paragraph_direction(display_row)
+        } else {
+            TextDirection::LeftToRight
+        };
+        text_system.layout_line_with_direction(&line, font_size, &runs, None, direction)
     }
 
     pub fn x_for_display_point(
@@ -2236,6 +2243,19 @@ impl DisplaySnapshot {
 
     pub fn text(&self) -> String {
         self.text_chunks(DisplayRow(0)).collect()
+    }
+
+    pub fn paragraph_direction(&self, display_row: DisplayRow) -> TextDirection {
+        let buffer_point =
+            self.display_point_to_point(DisplayPoint::new(display_row, 0), Bias::Left);
+        let buffer_row = MultiBufferRow(buffer_point.row);
+        let line_range = Point::new(buffer_row.0, 0)
+            ..Point::new(buffer_row.0, self.buffer_snapshot().line_len(buffer_row));
+        let line = self
+            .buffer_snapshot()
+            .text_for_range(line_range)
+            .collect::<String>();
+        detect_text_direction(&line)
     }
 
     pub fn line(&self, display_row: DisplayRow) -> String {

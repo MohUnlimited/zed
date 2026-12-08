@@ -1,22 +1,21 @@
-use std::path::Path;
-
 use anyhow::{Context as _, Result, ensure};
 use guppy::{
     MetadataCommand,
-    graph::{DependencyDirection, ExternalSource, PackageGraph, PackageSet, PackageSource},
+    graph::{
+        DependencyDirection, ExternalSource, PackageGraph, PackageMetadata, PackageSet,
+        PackageSource,
+    },
 };
 use url::Url;
 
-pub fn load_workspace_graph(manifest_path: &Path) -> Result<PackageGraph> {
+pub fn load_workspace_graph() -> Result<PackageGraph> {
     MetadataCommand::new()
-        .manifest_path(manifest_path)
         .build_graph()
-        .with_context(|| {
-            format!(
-                "failed to load the GPUI workspace at {}",
-                manifest_path.display()
-            )
-        })
+        .context("failed to load the workspace crate graph")
+}
+
+pub fn is_gpui_root(package: PackageMetadata<'_>) -> bool {
+    package.in_workspace() && package.name().starts_with("gpui")
 }
 
 /// Returns all GPUI crates in the current workspace
@@ -32,6 +31,7 @@ pub(super) fn release_dependencies(graph: &PackageGraph) -> Result<PackageSet<'_
     let roots = graph
         .workspace()
         .iter_by_name()
+        .filter(|(_, package)| is_gpui_root(*package))
         .map(|(_, package)| package.id())
         .collect::<Vec<_>>();
     ensure!(!roots.is_empty(), "no GPUI crates found in the workspace");
@@ -287,9 +287,7 @@ mod tests {
                 "collections",
                 "build_helper",
                 "optional_helper",
-                "fork",
-                "test_helper",
-                "zed",
+                "fork"
             ]
             .into_iter()
             .collect(),
@@ -324,10 +322,8 @@ mod tests {
             explanation
                 .packages(DependencyDirection::Forward)
                 .map(|package| package.name())
-                .collect::<std::collections::BTreeSet<_>>(),
-            ["gpui_platform", "zed", "gpui", "registry", "fork"]
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<Vec<_>>(),
+            ["gpui_platform", "gpui", "registry", "fork"],
         );
         assert_eq!(
             explanation
@@ -336,7 +332,6 @@ mod tests {
                 .map(|link| (link.from().name(), link.to().name()))
                 .collect::<std::collections::BTreeSet<_>>(),
             [
-                ("zed", "gpui"),
                 ("gpui_platform", "gpui"),
                 ("gpui", "registry"),
                 ("registry", "fork")
@@ -348,9 +343,9 @@ mod tests {
         assert_eq!(root.len(), 1);
         assert!(
             root.packages(DependencyDirection::Forward)
-                .all(|package| package.in_workspace())
+                .all(is_gpui_root)
         );
-        for excluded in ["registry", "missing"] {
+        for excluded in ["zed", "test_helper", "registry", "missing"] {
             assert!(explain_crate(&graph, excluded).is_err(), "{excluded}");
         }
 
@@ -402,13 +397,13 @@ mod tests {
     }
 
     #[test]
-    fn includes_standalone_workspace_members_without_a_gpui_prefix() -> Result<()> {
+    fn requires_workspace_gpui_roots() -> Result<()> {
         let graph = fixture(&[FixturePackage {
             name: "zed",
             origin: Workspace,
             dependencies: &[],
         }])?;
-        assert_eq!(gpui_crates(&graph)?.len(), 1);
+        assert!(gpui_crates(&graph).is_err());
         Ok(())
     }
 

@@ -37,8 +37,8 @@ use gpui::{
     ImageFormat, ImageSource, InputHandler, KeyContext, Length, MouseButton, MouseDownEvent,
     MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Stateful,
     StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
-    TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout,
-    actions, canvas, img, point, quad, relative, size,
+    TextDirection, TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection,
+    WrappedLineLayout, actions, canvas, detect_text_direction, img, point, quad, relative, size,
 };
 use language::{
     Bias, CharClassifier, Language, LanguageRegistry, OffsetUtf16, ResolvedHighlights, Rope,
@@ -507,7 +507,7 @@ pub struct Markdown {
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
     active_root_block: Option<usize>,
-    parsed_markdown: Arc<ParsedMarkdown>,
+    parsed_markdown: ParsedMarkdown,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
     should_reparse: bool,
     pending_parse: Option<Task<()>>,
@@ -730,7 +730,7 @@ impl Markdown {
             active_root_block: None,
             should_reparse: false,
             images_by_source_offset: Default::default(),
-            parsed_markdown: Arc::default(),
+            parsed_markdown: ParsedMarkdown::default(),
             pending_parse: None,
             focus_handle,
             language_registry,
@@ -1006,21 +1006,12 @@ impl Markdown {
         &self.source
     }
 
-    pub fn options(&self) -> MarkdownOptions {
-        self.options
-    }
-
     pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         if self.source != self.parsed_markdown.source {
             return Vec::new();
         }
 
         self.parsed_markdown.non_rendered_source_ranges()
-    }
-
-    /// The last completed parse, which may not match the current source.
-    pub fn parsed_markdown_snapshot(&self) -> Arc<ParsedMarkdown> {
-        self.parsed_markdown.clone()
     }
 
     pub fn first_code_block_language(&self) -> Option<Arc<Language>> {
@@ -1270,10 +1261,10 @@ impl Markdown {
             self.pending_parse.take();
             self.pending_heading_scroll = None;
             self.pending_autoscroll = None;
-            self.parsed_markdown = Arc::new(ParsedMarkdown {
+            self.parsed_markdown = ParsedMarkdown {
                 source: self.source.clone(),
                 ..Default::default()
-            });
+            };
             self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
@@ -1422,7 +1413,7 @@ impl Markdown {
             let (parsed, images_by_source_offset) = parsed.await;
 
             this.update(cx, |this, cx| {
-                this.parsed_markdown = Arc::new(parsed);
+                this.parsed_markdown = parsed;
                 this.images_by_source_offset = images_by_source_offset;
                 if this.active_root_block.is_some_and(|block_index| {
                     block_index >= this.parsed_markdown.root_block_starts.len()
@@ -1616,7 +1607,7 @@ impl ParsedMarkdown {
         0
     }
 
-    pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
+    fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
         let mut active_link = None;
         let mut active_image: Option<Range<usize>> = None;
@@ -1721,52 +1712,6 @@ impl ParsedMarkdown {
             CodeBlockKind::Indented => None,
         }
     }
-}
-
-/// Like [`Markdown::non_rendered_source_ranges`], but parses `source` itself, so it also
-/// works for markdown that hasn't been parsed yet (see [`MarkdownOptions::defer_parsing`]).
-pub fn parse_non_rendered_source_ranges(
-    source: &str,
-    options: MarkdownOptions,
-) -> Vec<Range<usize>> {
-    let parsed = if options.parse_links_only {
-        ParsedMarkdown {
-            events: Arc::from(parse_links_only(source)),
-            ..Default::default()
-        }
-    } else {
-        let parsed = parse_markdown_with_options(
-            source,
-            options.parse_html,
-            options.parse_heading_slugs,
-            options.render_metadata_blocks,
-        );
-        ParsedMarkdown {
-            events: Arc::from(parsed.events),
-            link_definition_spans: Arc::from(parsed.link_definition_spans),
-            ..Default::default()
-        }
-    };
-    parsed.non_rendered_source_ranges()
-}
-
-/// `non_rendered_ranges` must be sorted by start and disjoint, as returned by
-/// [`Markdown::non_rendered_source_ranges`]. Matches may arrive in any order.
-pub fn filter_non_rendered_matches(
-    matches: Vec<Range<usize>>,
-    non_rendered_ranges: &[Range<usize>],
-) -> Vec<Range<usize>> {
-    matches
-        .into_iter()
-        .filter(|match_range| {
-            let candidate =
-                non_rendered_ranges.partition_point(|range| range.end <= match_range.start);
-
-            !non_rendered_ranges
-                .get(candidate)
-                .is_some_and(|range| range.start < match_range.end)
-        })
-        .collect()
 }
 
 struct PendingCodeBlock<'a> {
@@ -2433,7 +2378,12 @@ impl MarkdownElement {
         bullet: AnyElement,
         range: &Range<usize>,
         markdown_end: usize,
+        text_align: TextAlign,
     ) {
+        builder.push_text_style(TextStyleRefinement {
+            text_align: Some(text_align),
+            ..Default::default()
+        });
         builder.push_div(
             div()
                 .when(!self.style.height_is_multiple_of_line_height, |el| {
@@ -2443,6 +2393,10 @@ impl MarkdownElement {
                 })
                 .h_flex()
                 .items_start()
+                .text_align(text_align)
+                .when(text_align == TextAlign::Right, |this| {
+                    this.w_full().flex_row_reverse()
+                })
                 .child(bullet),
             range,
             markdown_end,
@@ -2453,6 +2407,7 @@ impl MarkdownElement {
     fn pop_markdown_list_item(&self, builder: &mut MarkdownElementBuilder) {
         builder.pop_div();
         builder.pop_div();
+        builder.pop_text_style();
     }
 
     fn paint_mouse_listeners(
@@ -2921,19 +2876,34 @@ impl Element for MarkdownElement {
                             let text_align_override = builder
                                 .table
                                 .current_cell_alignment()
-                                .and_then(alignment_to_text_align);
+                                .and_then(alignment_to_text_align)
+                                .or_else(|| {
+                                    paragraph_direction_text_align(
+                                        &parsed_markdown.source[range.clone()],
+                                    )
+                                });
                             self.push_markdown_paragraph(
                                 &mut builder,
                                 range,
                                 markdown_end,
                                 text_align_override,
                             );
+                            // The base direction is decided once per paragraph so
+                            // that all of its lines share one embedding level.
+                            builder.paragraph_direction = Some(detect_text_direction(
+                                &parsed_markdown.source[range.clone()],
+                            ));
                         }
                         MarkdownTag::Heading { level, .. } => {
                             let text_align_override = builder
                                 .table
                                 .current_cell_alignment()
-                                .and_then(alignment_to_text_align);
+                                .and_then(alignment_to_text_align)
+                                .or_else(|| {
+                                    paragraph_direction_text_align(
+                                        &parsed_markdown.source[range.clone()],
+                                    )
+                                });
                             self.push_markdown_heading(
                                 &mut builder,
                                 *level,
@@ -2941,6 +2911,9 @@ impl Element for MarkdownElement {
                                 markdown_end,
                                 text_align_override,
                             );
+                            builder.paragraph_direction = Some(detect_text_direction(
+                                &parsed_markdown.source[range.clone()],
+                            ));
                         }
                         MarkdownTag::BlockQuote(kind) => {
                             self.push_markdown_block_quote(
@@ -3163,7 +3136,17 @@ impl Element for MarkdownElement {
                             } else {
                                 div().child("•").into_any_element()
                             };
-                            self.push_markdown_list_item(&mut builder, bullet, range, markdown_end);
+                            let text_align = paragraph_direction_text_align(
+                                &parsed_markdown.source[range.clone()],
+                            )
+                            .unwrap_or(self.style.base_text_style.text_align);
+                            self.push_markdown_list_item(
+                                &mut builder,
+                                bullet,
+                                range,
+                                markdown_end,
+                                text_align,
+                            );
                         }
                         MarkdownTag::Emphasis => builder.push_text_style(TextStyleRefinement {
                             font_style: Some(FontStyle::Italic),
@@ -3360,9 +3343,11 @@ impl Element for MarkdownElement {
                     }
                     MarkdownTagEnd::Paragraph => {
                         self.pop_markdown_paragraph(&mut builder);
+                        builder.paragraph_direction = None;
                     }
                     MarkdownTagEnd::Heading(_) => {
                         self.pop_markdown_heading(&mut builder);
+                        builder.paragraph_direction = None;
                     }
                     MarkdownTagEnd::BlockQuote(_kind) => {
                         self.pop_markdown_block_quote(&mut builder);
@@ -3969,6 +3954,17 @@ fn alignment_to_text_align(alignment: Alignment) -> Option<TextAlign> {
     }
 }
 
+/// Returns the text alignment for a block of prose based on its detected base
+/// direction: right-to-left paragraphs align to the right, everything else
+/// keeps the default alignment (`None`).
+fn paragraph_direction_text_align(text: &str) -> Option<TextAlign> {
+    if detect_text_direction(text).is_rtl() {
+        Some(TextAlign::Right)
+    } else {
+        None
+    }
+}
+
 // The contents of loose list items are wrapped in a paragraph, so their task
 // marker follows `Start(Paragraph)` rather than `Start(Item)`.
 fn task_list_marker_for_item(
@@ -4013,6 +4009,10 @@ struct MarkdownElementBuilder {
     table: TableState,
     syntax_theme: Arc<SyntaxTheme>,
     highlights: MarkdownHighlights,
+    /// The base direction of the paragraph currently being rendered. Set when
+    /// a paragraph or heading starts so that every line of the paragraph
+    /// shares one base direction, as required by UAX #9.
+    paragraph_direction: Option<TextDirection>,
 }
 
 struct MarkdownHighlights {
@@ -4134,6 +4134,7 @@ impl MarkdownElementBuilder {
             table: TableState::default(),
             syntax_theme,
             highlights,
+            paragraph_direction: None,
         }
     }
 
@@ -4583,7 +4584,28 @@ impl MarkdownElementBuilder {
                     .highlights_for_line(first_mapping.source_index..self.current_source_index)
             })
             .unwrap_or_default();
-        let text = StyledText::new(line.text).with_runs(line.runs);
+        // Code blocks always keep left-to-right paragraph layout; prose gets
+        // its base direction detected from the rendered text so that
+        // Persian/Arabic-dominant paragraphs shape with an RTL embedding
+        // level while English prose stays LTR. When the paragraph's base
+        // direction is already known, it wins over the per-line detection so
+        // that all lines of a paragraph agree on the embedding level.
+        let direction = if self.code_block_stack.last().is_some() {
+            TextDirection::LeftToRight
+        } else {
+            self.paragraph_direction
+                .unwrap_or_else(|| detect_text_direction(&line.text))
+        };
+        // Right-to-left paragraphs align to the right unless the paragraph
+        // was given an explicit (non-default) alignment.
+        let text_align = if direction.is_rtl() && text_align == TextAlign::Left {
+            TextAlign::Right
+        } else {
+            text_align
+        };
+        let text = StyledText::new(line.text)
+            .with_runs(line.runs)
+            .with_direction(direction);
         let rendered_line = Rc::new(RenderedLine {
             layout: text.layout().clone(),
             visible_bounds: Cell::new(None),
@@ -4851,39 +4873,52 @@ impl RenderedLine {
                 .wrap_boundaries()
                 .iter()
                 .map(|wrap_boundary| {
-                    let glyph =
-                        &unwrapped_layout.runs[wrap_boundary.run_ix].glyphs[wrap_boundary.glyph_ix];
-                    (wrapped_line_start + glyph.index, glyph.position.x)
+                    unwrapped_layout.runs[wrap_boundary.run_ix].glyphs[wrap_boundary.glyph_ix]
+                        .position
+                        .x
                 })
-                .chain([(wrapped_line_end, unwrapped_layout.width)]);
-
-            let mut row_start = wrapped_line_start;
+                .chain([unwrapped_layout.width]);
+            let mut row_ranges = SmallVec::<[(Pixels, Pixels); 1]>::with_capacity(
+                wrapped_line.wrap_boundaries().len() + 1,
+            );
             let mut row_start_x = Pixels::ZERO;
+            for row_end_x in row_ends {
+                row_ranges.push((row_start_x, row_end_x));
+                row_start_x = row_end_x;
+            }
+            if unwrapped_layout.direction.is_rtl() {
+                row_ranges.reverse();
+            }
 
-            for (row_end, row_end_x) in row_ends {
-                let selection_start = rendered_start.max(row_start);
-                let selection_end = rendered_end.min(row_end);
+            let selection_start = rendered_start.max(wrapped_line_start) - wrapped_line_start;
+            let selection_end = rendered_end.min(wrapped_line_end) - wrapped_line_start;
+            let mut selected_x_ranges =
+                unwrapped_layout.x_ranges_for_range(selection_start..selection_end);
+            if selection_start < selection_end && selected_x_ranges.is_empty() {
+                let start_x = unwrapped_layout.x_for_index(selection_start);
+                let end_x = unwrapped_layout.x_for_index(selection_end);
+                selected_x_ranges.push(start_x.min(end_x)..start_x.max(end_x));
+            }
 
-                if selection_start < selection_end {
-                    let alignment_offset = self.alignment_offset_for_segment(
-                        line_bounds.size.width,
-                        row_start_x,
-                        row_end_x,
-                    );
-                    let x_for_index = |index| {
-                        line_bounds.left()
-                            + alignment_offset
-                            + unwrapped_layout.x_for_index(index - wrapped_line_start)
-                            - row_start_x
-                    };
-                    f(Bounds::from_corners(
-                        point(x_for_index(selection_start), row_top),
-                        point(x_for_index(selection_end), row_top + line_height),
-                    ));
+            for (row_start_x, row_end_x) in row_ranges {
+                let alignment_offset = self.alignment_offset_for_segment(
+                    line_bounds.size.width,
+                    row_start_x,
+                    row_end_x,
+                );
+                for selected_x_range in &selected_x_ranges {
+                    let start_x = selected_x_range.start.max(row_start_x);
+                    let end_x = selected_x_range.end.min(row_end_x);
+                    if start_x < end_x {
+                        let x_for_position =
+                            |x| line_bounds.left() + alignment_offset + x - row_start_x;
+                        f(Bounds::from_corners(
+                            point(x_for_position(start_x), row_top),
+                            point(x_for_position(end_x), row_top + line_height),
+                        ));
+                    }
                 }
 
-                row_start = row_end;
-                row_start_x = row_end_x;
                 row_top += line_height;
             }
         }
@@ -5000,12 +5035,17 @@ impl RenderedLine {
             let relative_y = (position.y - bounds.top()).max(px(0.));
             let wrapped_row_ix = (relative_y / line_height) as usize;
             let boundaries = wrapped_line.wrap_boundaries();
+            let segment_ix = if wrapped_line.unwrapped_layout.direction.is_rtl() {
+                boundaries.len().checked_sub(wrapped_row_ix)?
+            } else {
+                wrapped_row_ix
+            };
 
-            let segment_start_x = if wrapped_row_ix == 0 {
+            let segment_start_x = if segment_ix == 0 {
                 px(0.)
             } else {
                 boundaries
-                    .get(wrapped_row_ix - 1)
+                    .get(segment_ix - 1)
                     .map(|b| {
                         wrapped_line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix]
                             .position
@@ -5014,7 +5054,7 @@ impl RenderedLine {
                     .unwrap_or(px(0.))
             };
             let segment_end_x = boundaries
-                .get(wrapped_row_ix)
+                .get(segment_ix)
                 .map(|b| {
                     wrapped_line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix]
                         .position
@@ -5997,44 +6037,6 @@ mod tests {
             assert!(!markdown.is_parsing());
             assert_eq!(markdown.non_rendered_source_ranges(), vec![0..1, 3..25]);
         });
-    }
-
-    #[gpui::test]
-    fn test_parse_non_rendered_source_ranges_for_deferred_markdown(cx: &mut TestAppContext) {
-        let markdown = cx.new(|cx| Markdown::new_deferred("[a](https://example.com)", None, cx));
-        cx.run_until_parked();
-
-        markdown.read_with(cx, |markdown, _| {
-            assert_eq!(
-                markdown.non_rendered_source_ranges(),
-                Vec::<Range<usize>>::new()
-            );
-            assert_eq!(
-                parse_non_rendered_source_ranges(markdown.source(), markdown.options()),
-                vec![0..1, 2..24]
-            );
-        });
-    }
-
-    #[test]
-    fn test_filter_non_rendered_matches() {
-        let matches = vec![1..9, 30..37, 58..65];
-        let non_rendered_ranges = vec![0..1, 9..38];
-
-        assert_eq!(
-            filter_non_rendered_matches(matches, &non_rendered_ranges),
-            vec![1..9, 58..65]
-        );
-    }
-
-    #[test]
-    fn test_filter_non_rendered_matches_regardless_of_match_order() {
-        let non_rendered_ranges = vec![0..1, 9..38];
-
-        assert_eq!(
-            filter_non_rendered_matches(vec![58..65, 1..9, 30..37], &non_rendered_ranges),
-            vec![58..65, 1..9]
-        );
     }
 
     #[gpui::test]
@@ -8115,6 +8117,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_bounds_for_source_range_preserves_bidi_segments_across_lines(cx: &mut TestAppContext) {
+        let source = "אבג\n\nabc אבג def";
+        let second_line_start = "אבג\n\n".len();
+        let selection_end = second_line_start + "abc א".len();
+        let rendered = render_markdown(source, cx);
+        let second_line = rendered
+            .lines
+            .iter()
+            .find(|line| line.layout.text().starts_with("abc"))
+            .expect("second line should be rendered");
+        let second_row_top = second_line.layout.bounds().top();
+
+        let highlight_bounds = rendered.bounds_for_source_range(0..selection_end);
+        let second_row_bounds = highlight_bounds
+            .into_iter()
+            .filter(|bounds| bounds.top() == second_row_top)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            second_row_bounds.len(),
+            2,
+            "the Latin text and first Hebrew character occupy disjoint visual ranges"
+        );
+        assert!(second_row_bounds[0].right() <= second_row_bounds[1].left());
+        for bounds in second_row_bounds {
+            assert_eq!(bounds.top(), second_row_top);
+            assert_eq!(
+                bounds.bottom(),
+                second_row_top + second_line.layout.line_height()
+            );
+        }
+    }
+
+    #[gpui::test]
     fn test_heading_font_sizes_are_distinct(cx: &mut TestAppContext) {
         let rendered = render_markdown("# H1\n\n## H2\n\n### H3\n\nBody text", cx);
 
@@ -8322,6 +8358,108 @@ mod tests {
             "code block line height ({code_line_height:?}) should follow the overridden \
              font size, expected ~{}",
             overridden_font_size * 1.5
+        );
+    }
+
+    #[gpui::test]
+    fn test_paragraph_direction_follows_content(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let style = {
+            let window = cx.add_empty_window();
+            window.update(|window, cx| MarkdownStyle::themed(MarkdownFont::Preview, window, cx))
+        };
+
+        let markdown = cx.new(|cx| {
+            Markdown::new(
+                indoc::indoc! {r#"
+                    Persian first
+
+                    Zed بهترین ویرایشگر است
+
+                    A paragraph that mentions یک کلمه of Persian stays LTR.
+
+                    # عنوان فارسی
+
+                    این یک پاراگراف فارسی درباره ویرایشگرهای متنی صحبت می‌کند
+                    Zed
+
+                    This is an English paragraph about text editors and the way
+                    they render documents
+                    فارسی
+
+                    ```
+                    کد در بلاک کد
+                    ```
+                "#}
+                .into(),
+                None,
+                None,
+                cx,
+            )
+        });
+        let rendered = render_markdown_entity_in_view(markdown, style, None, None, cx);
+
+        let alignments = rendered
+            .lines
+            .iter()
+            .map(|line| line.text_align)
+            .collect::<Vec<_>>();
+
+        // English prose stays left-aligned.
+        assert_eq!(alignments[0], TextAlign::Left);
+        // A Persian-dominant paragraph that starts with an English product
+        // name is still detected as right-to-left.
+        assert_eq!(alignments[1], TextAlign::Right);
+        // An English-dominant paragraph with a single Persian word stays LTR.
+        assert_eq!(alignments[2], TextAlign::Left);
+        // Headings follow the same detection as paragraphs.
+        assert_eq!(alignments[3], TextAlign::Right);
+        // A paragraph is detected as a whole, so a Persian-dominant paragraph
+        // that mentions an English product name stays right-aligned.
+        assert_eq!(alignments[4], TextAlign::Right);
+        // An English-dominant paragraph that mentions a Persian word stays
+        // left-aligned.
+        assert_eq!(alignments[5], TextAlign::Left);
+        // Fenced code blocks always keep left-to-right layout.
+        assert_eq!(alignments[6], TextAlign::Left);
+    }
+
+    #[gpui::test]
+    fn test_list_item_direction_follows_content(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let style = {
+            let window = cx.add_empty_window();
+            window.update(|window, cx| MarkdownStyle::themed(MarkdownFont::Preview, window, cx))
+        };
+        let markdown = cx.new(|cx| {
+            Markdown::new(
+                indoc::indoc! {r#"
+                    - این متن شامل `inline_code` است.
+                    - This is an `inline_code` test.
+                    1. عنوان فارسی
+                    2. English item
+                "#}
+                .into(),
+                None,
+                None,
+                cx,
+            )
+        });
+        let rendered = render_markdown_entity_in_view(markdown, style, None, None, cx);
+        let alignments = rendered
+            .lines
+            .iter()
+            .map(|line| line.text_align)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            alignments,
+            [
+                TextAlign::Right,
+                TextAlign::Left,
+                TextAlign::Right,
+                TextAlign::Left,
+            ]
         );
     }
 
@@ -9674,12 +9812,19 @@ mod tests {
             self.text_system.rasterize_glyph(params, raster_bounds)
         }
 
-        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        fn layout_line(
+            &self,
+            text: &str,
+            font_size: Pixels,
+            runs: &[FontRun],
+            direction: gpui::TextDirection,
+        ) -> LineLayout {
             self.shaped_lines
                 .lock()
                 .expect("shaped lines lock should not be poisoned")
                 .push((text.to_string(), runs.iter().map(|run| run.len).collect()));
-            self.text_system.layout_line(text, font_size, runs)
+            self.text_system
+                .layout_line(text, font_size, runs, direction)
         }
 
         fn recommended_rendering_mode(

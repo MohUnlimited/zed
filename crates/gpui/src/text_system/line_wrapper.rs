@@ -1,4 +1,7 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
+use crate::{
+    FontId, FontRun, Pixels, SharedString, TextDirection, TextRun, TextSystem,
+    detect_text_direction, px,
+};
 use gpui_util::collections::FxHashMap;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -106,6 +109,7 @@ impl LineWrapper {
                 }
             }
         }
+        let shaped_widths = shaped_rtl_char_widths(text_system, text, *font_id, *font_size);
         let mut break_indices = Self::break_indices(text).peekable();
         let mut grapheme_indices = text
             .grapheme_indices(true)
@@ -149,7 +153,10 @@ impl LineWrapper {
                             first_non_whitespace_ix = Some(ix);
                         }
 
-                        width_for_char(c)
+                        shaped_widths
+                            .as_ref()
+                            .and_then(|widths| widths.get(ix).copied())
+                            .unwrap_or_else(|| width_for_char(c))
                     }
                     WrapBoundaryCandidate::Element {
                         width: element_width,
@@ -536,6 +543,51 @@ impl LineWrapper {
     }
 }
 
+fn shaped_rtl_char_widths(
+    text_system: &TextSystem,
+    text: &str,
+    font_id: FontId,
+    font_size: Pixels,
+) -> Option<Vec<Pixels>> {
+    if !detect_text_direction(text).is_rtl() {
+        return None;
+    }
+
+    // Isolated Arabic characters can have different advances from their
+    // contextual forms, so derive wrapping widths from the fully shaped line.
+    let layout = text_system.platform_text_system.layout_line(
+        text,
+        font_size,
+        &[FontRun {
+            len: text.len(),
+            font_id,
+        }],
+        TextDirection::RightToLeft,
+    );
+    let mut glyphs = layout
+        .runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter())
+        .collect::<Vec<_>>();
+    glyphs.sort_by(|left, right| {
+        left.position
+            .x
+            .partial_cmp(&right.position.x)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut widths = vec![Pixels::ZERO; text.len()];
+    for (glyph_ix, glyph) in glyphs.iter().enumerate() {
+        let next_x = glyphs
+            .get(glyph_ix + 1)
+            .map_or(layout.width, |next_glyph| next_glyph.position.x);
+        if let Some(width) = widths.get_mut(glyph.index) {
+            *width += next_x - glyph.position.x;
+        }
+    }
+    Some(widths)
+}
+
 fn trim_truncation_end(text: &str) -> &str {
     let end = text
         .grapheme_indices(true)
@@ -865,6 +917,29 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn test_rtl_wrap_uses_shaped_widths() {
+        let mut wrapper = build_wrapper();
+        let text = "אאא";
+        let character_width =
+            wrapper
+                .text_system
+                .layout_width(wrapper.font_id, wrapper.font_size, 'א');
+        wrapper.char_widths.other.insert('א', character_width * 2.0);
+
+        let fragments = [LineFragment::text(text)];
+        assert!(
+            wrapper
+                .wrap_line(
+                    &fragments,
+                    character_width * 3.0,
+                    IndentAdjustment::NoIndent,
+                )
+                .next()
+                .is_none()
+        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use anyhow::{Context as _, Result};
 use etagere::{AtlasAllocator, size2};
 use gpui::{
-    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
-    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
+    AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
+    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
 };
 use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
@@ -46,15 +46,12 @@ struct ReclaimPollState {
     stopped: bool,
 }
 
-pub struct WgpuAtlas {
-    state: Mutex<AtlasState<WgpuAtlasTextures>>,
-    glyphs_invalidated: AtlasInvalidationFlag,
-}
+pub struct WgpuAtlas(Mutex<AtlasState<WgpuAtlasTextures>>);
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for WgpuAtlas {
     fn drop(&mut self) {
-        self.state.lock().backend.reclaim_poll.lock().stopped = true;
+        self.0.lock().backend.reclaim_poll.lock().stopped = true;
     }
 }
 
@@ -90,7 +87,7 @@ impl WgpuAtlas {
         color_texture_format: wgpu::TextureFormat,
     ) -> Self {
         let max_texture_size = device.limits().max_texture_dimension_2d;
-        let state = AtlasState::new(WgpuAtlasTextures {
+        WgpuAtlas(Mutex::new(AtlasState::new(WgpuAtlasTextures {
             device,
             queue,
             max_texture_size,
@@ -102,12 +99,7 @@ impl WgpuAtlas {
             dropped_texture_count: 0,
             #[cfg(not(target_family = "wasm"))]
             reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
-        });
-        let glyphs_invalidated = state.glyphs_invalidated_flag();
-        WgpuAtlas {
-            state: Mutex::new(state),
-            glyphs_invalidated,
-        }
+        })))
     }
 
     pub fn from_context(context: &WgpuContext) -> Self {
@@ -119,17 +111,17 @@ impl WgpuAtlas {
     }
 
     pub fn before_frame(&self) {
-        self.state.lock().backend.flush_uploads();
+        self.0.lock().backend.flush_uploads();
     }
 
     pub fn take_dropped_textures(&self) -> bool {
-        std::mem::take(&mut self.state.lock().backend.dropped_textures)
+        std::mem::take(&mut self.0.lock().backend.dropped_textures)
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub fn schedule_reclaim_poll(&self) {
         let (device, queue, reclaim_poll) = {
-            let lock = self.state.lock();
+            let lock = self.0.lock();
             (
                 Arc::clone(&lock.backend.device),
                 Arc::clone(&lock.backend.queue),
@@ -234,7 +226,7 @@ impl WgpuAtlas {
     /// replays a paint from before the image was dropped, so callers must skip
     /// those sprites rather than assume the texture exists.
     pub fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
-        let lock = self.state.lock();
+        let lock = self.0.lock();
         let texture = lock.backend.storage.get(id)?;
         Some(WgpuTextureInfo {
             view: texture.view.clone(),
@@ -245,7 +237,7 @@ impl WgpuAtlas {
     /// Clears all cached textures and tiles, forcing them to be recreated.
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
-        self.state.lock().clear(|textures| {
+        self.0.lock().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
@@ -255,7 +247,7 @@ impl WgpuAtlas {
     /// Handles device lost by clearing all textures and cached tiles.
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
-        self.state.lock().clear(|textures| {
+        self.0.lock().clear(|textures| {
             textures.device = context.device.clone();
             textures.queue = context.queue.clone();
             textures.color_texture_format = context.color_texture_format();
@@ -277,13 +269,13 @@ impl PlatformAtlas for WgpuAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        self.0.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
-            let mut lock = self.state.lock();
+            let mut lock = self.0.lock();
             let dropped_before = lock.backend.dropped_texture_count;
             lock.remove(key);
             (lock.backend.dropped_texture_count != dropped_before).then(|| {
@@ -295,7 +287,7 @@ impl PlatformAtlas for WgpuAtlas {
             })
         };
         #[cfg(target_family = "wasm")]
-        self.state.lock().remove(key);
+        self.0.lock().remove(key);
         #[cfg(not(target_family = "wasm"))]
         if let Some((device, queue, reclaim_poll)) = reclaim_targets {
             match device.poll(wgpu::PollType::Poll) {
@@ -309,7 +301,7 @@ impl PlatformAtlas for WgpuAtlas {
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
-            let mut lock = self.state.lock();
+            let mut lock = self.0.lock();
             let dropped_before = lock.backend.dropped_texture_count;
             lock.remove_where(predicate);
             (lock.backend.dropped_texture_count != dropped_before).then(|| {
@@ -321,7 +313,7 @@ impl PlatformAtlas for WgpuAtlas {
             })
         };
         #[cfg(target_family = "wasm")]
-        self.state.lock().remove_where(predicate);
+        self.0.lock().remove_where(predicate);
         #[cfg(not(target_family = "wasm"))]
         if let Some((device, queue, reclaim_poll)) = reclaim_targets {
             match device.poll(wgpu::PollType::Poll) {
@@ -333,11 +325,7 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.state.lock().texture_bytes(texture_id)
-    }
-
-    fn take_glyphs_invalidated(&self) -> bool {
-        self.glyphs_invalidated.take()
+        self.0.lock().texture_bytes(texture_id)
     }
 }
 
@@ -461,7 +449,6 @@ impl WgpuAtlasTextures {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -881,7 +868,7 @@ mod tests {
 
         assert_ne!(wide_tile.texture_id, small_tile.texture_id);
         {
-            let lock = atlas.state.lock();
+            let lock = atlas.0.lock();
             let wide_texture = lock
                 .backend
                 .storage
@@ -940,7 +927,7 @@ mod tests {
         }
 
         let live_polychrome_textures = atlas
-            .state
+            .0
             .lock()
             .backend
             .storage
@@ -984,7 +971,7 @@ mod tests {
         assert_eq!(keeper_tile.texture_id, transient_tile.texture_id);
 
         atlas.remove(&transient_key);
-        let pending_uploads = &atlas.state.lock().backend.pending_uploads;
+        let pending_uploads = &atlas.0.lock().backend.pending_uploads;
         assert_eq!(pending_uploads.len(), 1);
         assert!(pending_uploads.contains_key(&(keeper_tile.texture_id, keeper_tile.tile_id.0)));
         Ok(())
@@ -1076,18 +1063,6 @@ mod tests {
         if mono_replacement.texture_id == mono_keeper.texture_id {
             assert_ne!(mono_replacement.bounds.origin, mono_keeper.bounds.origin);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn clear_reports_glyphs_invalidated_once() -> anyhow::Result<()> {
-        let (device, queue) = test_device_and_queue()?;
-        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
-
-        assert!(!atlas.take_glyphs_invalidated());
-        atlas.clear();
-        assert!(atlas.take_glyphs_invalidated());
-        assert!(!atlas.take_glyphs_invalidated());
         Ok(())
     }
 }

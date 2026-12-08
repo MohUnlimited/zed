@@ -168,6 +168,7 @@ impl MarkdownElement {
                 div().child(bullet).into_any_element(),
                 &list_item.source_range,
                 markdown_end,
+                self.style.base_text_style.text_align,
             );
             self.render_html_elements(
                 &list_item.content,

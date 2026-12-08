@@ -73,6 +73,74 @@ pub fn right(map: &DisplaySnapshot, mut point: DisplayPoint) -> DisplayPoint {
     map.clip_point(point, Bias::Right)
 }
 
+/// Returns the caret stop immediately to the visual left of the current point.
+pub fn left_visually(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+    text_layout_details: &TextLayoutDetails,
+) -> DisplayPoint {
+    move_visually(map, point, text_layout_details, true)
+}
+
+/// Returns the caret stop immediately to the visual right of the current point.
+pub fn right_visually(
+    map: &DisplaySnapshot,
+    point: DisplayPoint,
+    text_layout_details: &TextLayoutDetails,
+) -> DisplayPoint {
+    move_visually(map, point, text_layout_details, false)
+}
+
+fn move_visually(
+    map: &DisplaySnapshot,
+    mut point: DisplayPoint,
+    text_layout_details: &TextLayoutDetails,
+    move_left: bool,
+) -> DisplayPoint {
+    let line = map.layout_row(point.row(), text_layout_details);
+    if line.visual_index_positions.is_empty() {
+        return if move_left {
+            left(map, point)
+        } else {
+            right(map, point)
+        };
+    }
+
+    let current_x = line.x_for_index(point.column() as usize);
+    let mut target_x = None;
+    for position in &line.visual_index_positions {
+        let candidate = position.x;
+        let is_in_direction = if move_left {
+            candidate < current_x
+        } else {
+            candidate > current_x
+        };
+        let is_closest = target_x.is_none_or(|target| {
+            if move_left {
+                candidate > target
+            } else {
+                candidate < target
+            }
+        });
+        if is_in_direction && is_closest {
+            target_x = Some(candidate);
+        }
+    }
+
+    if let Some(target_x) = target_x {
+        *point.column_mut() = line.closest_index_for_x(target_x) as u32;
+        return map.clip_point(point, if move_left { Bias::Left } else { Bias::Right });
+    }
+
+    // At a paragraph's visual edge, preserve the usual logical-line wrapping
+    // behavior. RTL paragraphs swap the logical motion at that boundary.
+    if move_left == line.direction.is_rtl() {
+        right(map, point)
+    } else {
+        left(map, point)
+    }
+}
+
 /// Returns a column to the right of the current point, not performing any wrapping
 /// if that point is already at the end of line.
 pub fn saturating_right(map: &DisplaySnapshot, mut point: DisplayPoint) -> DisplayPoint {

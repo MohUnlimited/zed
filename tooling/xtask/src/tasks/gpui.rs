@@ -9,7 +9,6 @@ mod release;
 pub mod validation;
 
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, bail};
@@ -17,8 +16,6 @@ use clap::{Parser, Subcommand, ValueEnum};
 use guppy::graph::DependencyDirection;
 
 use crate::tasks::workflows::GitSha;
-
-pub(crate) const GPUI_REPOSITORY: &str = "zed-industries/gpui";
 
 #[derive(Subcommand)]
 pub enum GpuiCommand {
@@ -37,17 +34,11 @@ pub enum GpuiCommand {
     Why {
         /// Original Cargo package name
         crate_name: String,
-        /// Path to the GPUI workspace manifest
-        #[arg(long, default_value = "../gpui/Cargo.toml")]
-        manifest_path: PathBuf,
     },
 }
 
 #[derive(Parser)]
 pub struct GpuiArgs {
-    /// Path to the GPUI workspace manifest
-    #[arg(long, default_value = "../gpui/Cargo.toml")]
-    manifest_path: PathBuf,
     /// Full commit SHA to use when checking out workspace crates
     #[arg(long)]
     sha: GitSha,
@@ -84,7 +75,7 @@ struct PublishGpuiArgs {
 pub fn run_gpui(command: GpuiCommand) -> Result<()> {
     match command {
         GpuiCommand::Plan(args) => {
-            let graph = crate_graph::load_workspace_graph(&args.manifest_path)?;
+            let graph = crate_graph::load_workspace_graph()?;
             let dependencies = crate_graph::release_dependencies(&graph)?;
             let forks = forks::discover(&dependencies)?;
             let plan = publish_plan::build_publish_plan_with_forks(&graph, &forks)?;
@@ -141,17 +132,14 @@ pub fn run_gpui(command: GpuiCommand) -> Result<()> {
         } => {
             manifest::prepare(&plan, &repository, &checkout)?;
         }
-        GpuiCommand::Why {
-            crate_name,
-            manifest_path,
-        } => {
-            let graph = crate_graph::load_workspace_graph(&manifest_path)?;
+        GpuiCommand::Why { crate_name } => {
+            let graph = crate_graph::load_workspace_graph()?;
             let explanation = crate_graph::explain_crate(&graph, &crate_name)?;
             println!(
                 "Why `{crate_name}` is in the GPUI publish list (A -> B means A depends on B):"
             );
             for package in explanation.packages(DependencyDirection::Forward) {
-                if package.in_workspace() {
+                if crate_graph::is_gpui_root(package) {
                     println!("  {} is a GPUI workspace root", package.name());
                 }
             }
